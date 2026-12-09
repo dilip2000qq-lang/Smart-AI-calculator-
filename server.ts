@@ -1,5 +1,7 @@
 import 'dotenv/config';
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -8,55 +10,490 @@ const __dirname = path.dirname(__filename);
 
 const portArgIdx = process.argv.indexOf('--port');
 const cliPort = portArgIdx !== -1 ? Number(process.argv[portArgIdx + 1]) : NaN;
-const PORT = (Number.isFinite(cliPort) && cliPort > 0 ? cliPort : Number(process.env.PORT)) || 3000;
+const npmPort = Number(process.env.npm_config_port);
+const envPort = Number(process.env.PORT);
+const isValidPort = (val: number) => Number.isInteger(val) && val > 0 && val <= 65535;
+const PORT = isValidPort(cliPort)
+  ? cliPort
+  : isValidPort(npmPort)
+    ? npmPort
+    : isValidPort(envPort)
+      ? envPort
+      : 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
-async function getGenAi() {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
+import {
+  buildTtsFriendlySummary,
+  interpretMathOrVoiceCommand,
+  isModelNotFoundError,
+  isQuotaExhaustedError,
+  transcribeAudioWithFallback,
+  withTimeoutAndRetry,
+} from './server/aiMathInterpreter.ts';
+
+const VALID_ANGLE_UNITS = new Set(['DEG', 'RAD', 'GRAD'] as const);
+const VALID_SPEAK_LANGUAGES = new Set(['en', 'hi', 'en-US', 'hi-IN']);
+const ALLOWED_AUDIO_MIME_TYPES = new Set([
+  'audio/webm',
+  'audio/ogg',
+  'audio/opus',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/wave',
+  'audio/aac',
+  'audio/flac',
+]);
+
+const MAX_TRANSCRIPT_CHARS = 12_000;
+const MAX_SPEAK_TEXT_CHARS = 4_000;
+const MAX_AUDIO_BASE64_CHARS = 7_500_000;
+const MAX_HISTORY_ITEMS = 50;
+const MAX_HISTORY_TEXT_CHARS = 4_000;
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+const TTS_RESOLUTION_TTL_MS = 30 * 60_000;
+const TTS_BROWSER_COOLDOWN_MS = 60_000;
+
+let cachedTtsResolution: { mode: string; expiresAt: number } | null = null;
+
+class ApiKeyNotConfiguredError extends Error {
+  constructor() {
+    super('GEMINI_API_KEY is not configured.');
+    this.name = 'ApiKeyNotConfiguredError';
   }
+}
+
+class RequestValidationError extends Error {
+  status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = 'RequestValidationError';
+    this.status = status;
+  }
+}
+
+function redactSecrets(input: string): string {
+  let sanitized = input;
+  const configuredKey = process.env.GEMINI_API_KEY?.trim();
+  if (configuredKey && configuredKey.length >= 6) {
+    sanitized = sanitized.split(configuredKey).join('[REDACTED]');
+  }
+  return sanitized
+    .replace(/AIza[0-9A-Za-z_-]{16,}/g, '[REDACTED_API_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+/gi, 'Bearer [REDACTED]')
+    .replace(/([?&](?:key|api_key|apikey|token|secret|access_token)=)[^&\s"']+/gi, '$1[REDACTED]');
+}
+
+function safeLogError(context: string, err: unknown): void {
+  if (err instanceof Error) {
+    const cleanMsg = redactSecrets(err.message || 'Unknown error');
+    console.error(`[server] ${context} (${err.name}): ${cleanMsg}`);
+  } else {
+    console.error(`[server] ${context}: ${redactSecrets(String(err))}`);
+  }
+}
+
+function getServerApiKey(): string {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    throw new ApiKeyNotConfiguredError();
+  }
+  return apiKey;
+}
+
+async function getGenAi(apiVersion?: 'v1' | 'v1beta') {
+  const apiKey = getServerApiKey();
   const { GoogleGenAI, ThinkingLevel, Type } = await import('@google/genai');
+  // TTS models (gemini-3.8-flash-lite-tts, etc.) require v1beta;
+  // general generateContent models use SDK default unless apiVersion is specified.
   const ai = new GoogleGenAI({
     apiKey,
+    ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
+      },
+      retryOptions: {
+        attempts: 1,
       },
     },
   });
   return { ai, ThinkingLevel, Type };
 }
 
-function formatGeminiError(err: unknown): { status: number; message: string } {
+function extractUpstreamStatus(err: unknown): number | undefined {
+  const anyErr = err as {
+    status?: number;
+    code?: number | string;
+    cause?: { status?: number; code?: number | string };
+    error?: { code?: number | string; status?: string };
+  };
+  const candidate = Number(
+    anyErr?.status ?? anyErr?.code ?? anyErr?.cause?.status ?? anyErr?.error?.code
+  );
+  return Number.isInteger(candidate) && candidate >= 400 && candidate < 600
+    ? candidate
+    : undefined;
+}
+
+function formatGeminiError(err: unknown, context: string): { status: number; message: string } {
+  if (err instanceof RequestValidationError) {
+    return { status: err.status, message: err.message };
+  }
+  if (err instanceof ApiKeyNotConfiguredError) {
+    return {
+      status: 503,
+      message: 'Voice AI service is not configured on the server.',
+    };
+  }
+
+  safeLogError(context, err);
   const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes('PERMISSION_DENIED') || raw.includes('403') || raw.includes('API_KEY_INVALID')) {
+  const status = extractUpstreamStatus(err);
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    raw.includes('PERMISSION_DENIED') ||
+    raw.includes('UNAUTHENTICATED') ||
+    raw.includes('API_KEY_INVALID') ||
+    /\b403\b/.test(raw)
+  ) {
     return {
       status: 403,
-      message: 'API key rejected or missing permissions. Please verify your GEMINI_API_KEY in Settings > Secrets.',
+      message: 'Voice AI service credentials were rejected or lack required permissions (403).',
     };
   }
-  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
+  if (isQuotaExhaustedError(err) || status === 429 || /\b429\b/.test(raw)) {
     return {
       status: 429,
-      message: 'Quota exceeded or paid API key required for this model. Select a billing-enabled API key in Settings > Secrets.',
+      message: 'Voice AI quota exceeded (429). Please wait a moment and try again.',
     };
   }
-  if (raw.includes('NOT_FOUND') || raw.includes('404')) {
+  if (isModelNotFoundError(err) || status === 404) {
     return {
       status: 404,
-      message: `Model endpoint not found: ${raw}`,
+      message: 'Requested Gemini model or endpoint was not found (404). Please verify the model name and API version.',
+    };
+  }
+  if (status === 400 || raw.includes('INVALID_ARGUMENT') || /\b400\b/.test(raw)) {
+    return {
+      status: 400,
+      message: 'Voice audio format or input could not be processed (400). Please try speaking again or type your question.',
+    };
+  }
+  if (raw.includes('timed out') || raw.includes('ETIMEDOUT') || (err instanceof Error && err.name === 'AbortError')) {
+    return {
+      status: 504,
+      message: 'Voice AI took too long to respond. Please retry or simplify your question.',
+    };
+  }
+  if (raw === 'UNREADABLE_AI_RESPONSE') {
+    return {
+      status: 502,
+      message: 'Voice AI returned an unreadable response. Please retry.',
     };
   }
   return {
     status: 500,
-    message: raw || 'Unexpected server error.',
+    message: 'Unable to process voice request right now. Please try again.',
+  };
+}
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+function stripControlChars(str: string): string {
+  return str.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
+}
+
+function sanitizeAudioMimeType(rawMime: unknown): string {
+  if (rawMime === undefined || rawMime === null || rawMime === '') {
+    return 'audio/webm';
+  }
+  if (typeof rawMime !== 'string') {
+    throw new RequestValidationError('Invalid audio MIME type.');
+  }
+  let baseMime = rawMime.split(';')[0].trim().toLowerCase();
+  // Firefox or mobile browsers may report container MIME variants for audio-only MediaRecorder blobs
+  if (baseMime === 'video/webm') baseMime = 'audio/webm';
+  if (baseMime === 'video/ogg' || baseMime === 'application/ogg') baseMime = 'audio/ogg';
+  if (baseMime === 'audio/opus') baseMime = 'audio/ogg';
+  if (!ALLOWED_AUDIO_MIME_TYPES.has(baseMime)) {
+    throw new RequestValidationError('Unsupported audio MIME type.');
+  }
+  return baseMime;
+}
+
+interface ValidatedInterpretInput {
+  transcript: string;
+  audioBase64: string;
+  audioMimeType: string;
+  angleUnit: 'DEG' | 'RAD' | 'GRAD';
+  ans: number;
+  conversationHistory: Array<{ role: 'user' | 'assistant'; text: string }>;
+}
+
+function validateInterpretRequest(body: unknown): ValidatedInterpretInput {
+  if (!isPlainObject(body)) {
+    throw new RequestValidationError('Request body must be a JSON object.');
+  }
+
+  let transcript = '';
+  if (body.transcript !== undefined && body.transcript !== null) {
+    if (typeof body.transcript !== 'string') {
+      throw new RequestValidationError('transcript must be a string.');
+    }
+    transcript = stripControlChars(body.transcript).trim();
+    if (transcript.length > MAX_TRANSCRIPT_CHARS) {
+      throw new RequestValidationError(`transcript exceeds maximum length of ${MAX_TRANSCRIPT_CHARS} characters.`);
+    }
+  }
+
+  let audioBase64 = '';
+  if (body.audioBase64 !== undefined && body.audioBase64 !== null) {
+    if (typeof body.audioBase64 !== 'string') {
+      throw new RequestValidationError('audioBase64 must be a base64 string.');
+    }
+    const trimmedAudio = body.audioBase64.trim();
+    if (trimmedAudio.length > MAX_AUDIO_BASE64_CHARS) {
+      throw new RequestValidationError('Audio recording exceeds the maximum allowed size.', 413);
+    }
+    if (trimmedAudio.length > 0) {
+      const commaIdx = trimmedAudio.indexOf(',');
+      const stripped = commaIdx !== -1 ? trimmedAudio.slice(commaIdx + 1) : trimmedAudio;
+      const compact = stripped.replace(/\s+/g, '');
+      if (!compact || compact.length % 4 !== 0 || !BASE64_PATTERN.test(compact)) {
+        throw new RequestValidationError('audioBase64 is not valid base64 audio data.');
+      }
+      audioBase64 = compact;
+    }
+  }
+
+  if (!transcript && !audioBase64) {
+    throw new RequestValidationError('Please provide either a transcript or an audio recording.');
+  }
+
+  const audioMimeType = sanitizeAudioMimeType(body.audioMimeType);
+
+  let angleUnit: 'DEG' | 'RAD' | 'GRAD' = 'DEG';
+  if (body.angleUnit !== undefined && body.angleUnit !== null) {
+    if (typeof body.angleUnit !== 'string' || !VALID_ANGLE_UNITS.has(body.angleUnit as 'DEG' | 'RAD' | 'GRAD')) {
+      throw new RequestValidationError('angleUnit must be DEG, RAD, or GRAD.');
+    }
+    angleUnit = body.angleUnit as 'DEG' | 'RAD' | 'GRAD';
+  }
+
+  let ans = 0;
+  if (body.ans !== undefined && body.ans !== null) {
+    if (typeof body.ans !== 'number' || !Number.isFinite(body.ans)) {
+      throw new RequestValidationError('ans must be a finite number.');
+    }
+    ans = body.ans;
+  }
+
+  const conversationHistory: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+  if (body.conversationHistory !== undefined && body.conversationHistory !== null) {
+    if (!Array.isArray(body.conversationHistory)) {
+      throw new RequestValidationError('conversationHistory must be an array.');
+    }
+    if (body.conversationHistory.length > MAX_HISTORY_ITEMS) {
+      throw new RequestValidationError(`conversationHistory cannot exceed ${MAX_HISTORY_ITEMS} entries.`);
+    }
+    for (const item of body.conversationHistory) {
+      if (!isPlainObject(item)) {
+        throw new RequestValidationError('Each conversationHistory entry must be an object.');
+      }
+      if (item.role !== 'user' && item.role !== 'assistant') {
+        throw new RequestValidationError('conversationHistory role must be user or assistant.');
+      }
+      if (typeof item.text !== 'string') {
+        throw new RequestValidationError('conversationHistory text must be a string.');
+      }
+      const cleanText = stripControlChars(item.text).trim().slice(0, MAX_HISTORY_TEXT_CHARS);
+      if (cleanText) {
+        conversationHistory.push({ role: item.role, text: cleanText });
+      }
+    }
+  }
+
+  return {
+    transcript,
+    audioBase64,
+    audioMimeType,
+    angleUnit,
+    ans,
+    conversationHistory,
+  };
+}
+
+function validateSpeakRequest(body: unknown): { text: string; language?: string } {
+  if (!isPlainObject(body)) {
+    throw new RequestValidationError('Request body must be a JSON object.');
+  }
+  if (typeof body.text !== 'string' || !body.text.trim()) {
+    throw new RequestValidationError('Text is required for speech synthesis.');
+  }
+  const cleanText = stripControlChars(body.text).trim();
+  if (!cleanText) {
+    throw new RequestValidationError('Text is required for speech synthesis.');
+  }
+  if (cleanText.length > MAX_SPEAK_TEXT_CHARS) {
+    throw new RequestValidationError(`Text exceeds maximum length of ${MAX_SPEAK_TEXT_CHARS} characters.`);
+  }
+
+  let language: string | undefined;
+  if (body.language !== undefined && body.language !== null && body.language !== '') {
+    if (typeof body.language !== 'string' || !VALID_SPEAK_LANGUAGES.has(body.language)) {
+      throw new RequestValidationError('language must be one of en, hi, en-US, or hi-IN.');
+    }
+    language = body.language;
+  }
+
+  return { text: cleanText, language };
+}
+
+function createRateLimiter(options: {
+  windowMs: number;
+  maxRequests: number;
+  keyPrefix: string;
+}): express.RequestHandler {
+  const { windowMs, maxRequests, keyPrefix } = options;
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  const MAX_BUCKETS = 10_000;
+
+  const cleanupTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [key, entry] of buckets) {
+      if (entry.resetAt <= now) {
+        buckets.delete(key);
+      }
+    }
+  }, Math.max(windowMs, 60_000));
+  cleanupTimer.unref();
+
+  return (req: Request, res: Response, next: NextFunction) => {
+    const now = Date.now();
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const bucketKey = `${keyPrefix}:${clientIp}`;
+
+    if (buckets.size >= MAX_BUCKETS && !buckets.has(bucketKey)) {
+      for (const [k, v] of buckets) {
+        if (v.resetAt <= now) buckets.delete(k);
+        if (buckets.size < MAX_BUCKETS) break;
+      }
+      if (buckets.size >= MAX_BUCKETS) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey !== undefined) buckets.delete(oldestKey);
+      }
+    }
+
+    let entry = buckets.get(bucketKey);
+    if (!entry || entry.resetAt <= now) {
+      entry = { count: 0, resetAt: now + windowMs };
+      buckets.set(bucketKey, entry);
+    }
+
+    entry.count += 1;
+    const remaining = Math.max(0, maxRequests - entry.count);
+    const resetSeconds = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+
+    res.setHeader('RateLimit-Limit', String(maxRequests));
+    res.setHeader('RateLimit-Remaining', String(remaining));
+    res.setHeader('RateLimit-Reset', String(resetSeconds));
+
+    if (entry.count > maxRequests) {
+      res.setHeader('Retry-After', String(resetSeconds));
+      res.status(429).json({
+        error: 'Too many voice requests. Please wait a moment before trying again.',
+      });
+      return;
+    }
+
+    next();
   };
 }
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '30mb' }));
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  // Security headers compatible with embedded preview and SPA serving
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    next();
+  });
+
+  const interpretJsonParser = express.json({ limit: '8mb' });
+  const compactJsonParser = express.json({ limit: '16kb' });
+
+  const interpretLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 30,
+    keyPrefix: 'voice-interpret',
+  });
+  const speakLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 40,
+    keyPrefix: 'voice-speak',
+  });
+
+  const ensureWavAudio = (
+    base64Data: string,
+    rawMimeType?: string
+  ): { audioBase64: string; mimeType: string } => {
+    const rawBuf = Buffer.from(base64Data, 'base64');
+    const isRiffWav =
+      rawBuf.length >= 12 &&
+      rawBuf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      rawBuf.subarray(8, 12).toString('ascii') === 'WAVE';
+    if (isRiffWav) {
+      return { audioBase64: base64Data, mimeType: 'audio/wav' };
+    }
+    const lowerMime = (rawMimeType || '').toLowerCase();
+    if (
+      lowerMime &&
+      !lowerMime.includes('l16') &&
+      !lowerMime.includes('pcm') &&
+      !lowerMime.includes('wav')
+    ) {
+      return { audioBase64: base64Data, mimeType: rawMimeType || 'audio/wav' };
+    }
+
+    // Parse sample rate if present (e.g. "audio/L16;codec=pcm;rate=24000"), default 24000 Hz mono 16-bit LE
+    const rateMatch = lowerMime.match(/rate=(\d+)/);
+    const sampleRate = rateMatch ? Number(rateMatch[1]) || 24000 : 24000;
+    const numChannels = 1;
+    const bitsPerSample = 16;
+    const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+    const blockAlign = (numChannels * bitsPerSample) / 8;
+
+    const header = Buffer.alloc(44);
+    header.write('RIFF', 0, 'ascii');
+    header.writeUInt32LE(36 + rawBuf.length, 4);
+    header.write('WAVE', 8, 'ascii');
+    header.write('fmt ', 12, 'ascii');
+    header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20);
+    header.writeUInt16LE(numChannels, 22);
+    header.writeUInt32LE(sampleRate, 24);
+    header.writeUInt32LE(byteRate, 28);
+    header.writeUInt16LE(blockAlign, 32);
+    header.writeUInt16LE(bitsPerSample, 34);
+    header.write('data', 36, 'ascii');
+    header.writeUInt32LE(rawBuf.length, 40);
+
+    const wavBuf = Buffer.concat([header, rawBuf]);
+    return { audioBase64: wavBuf.toString('base64'), mimeType: 'audio/wav' };
+  };
 
   // Fast health check endpoint
   app.get('/api/health', (_req, res) => {
@@ -64,44 +501,35 @@ async function startServer() {
   });
 
   // Voice command transcription & conversational AI agent parsing
-  app.post('/api/voice/interpret', async (req, res) => {
+  app.post('/api/voice/interpret', interpretLimiter, interpretJsonParser, async (req, res) => {
     try {
       const {
         transcript: rawTranscript,
         audioBase64,
         audioMimeType,
-        angleUnit = 'DEG',
-        ans = 0,
-        conversationHistory = [],
-      } = req.body as {
-        transcript?: string;
-        audioBase64?: string;
-        audioMimeType?: string;
-        angleUnit?: 'DEG' | 'RAD' | 'GRAD';
-        ans?: number;
-        conversationHistory?: Array<{ role: 'user' | 'assistant'; text: string }>;
-      };
+        angleUnit,
+        ans,
+        conversationHistory,
+      } = validateInterpretRequest(req.body);
 
       const { ai, ThinkingLevel, Type } = await getGenAi();
-      let transcript = (rawTranscript || '').trim();
 
+      let transcript = rawTranscript;
       if (!transcript && audioBase64) {
-        const cleanBase64 = audioBase64.includes(',') ? audioBase64.split(',')[1] : audioBase64;
-        const transcribeInteraction = await ai.interactions.create({
-          model: 'gemini-3.5-transcribe',
-          input: [
-            {
-              type: 'audio',
-              data: cleanBase64,
-              mime_type: audioMimeType || 'audio/webm',
-            },
-            {
-              type: 'text',
-              text: 'Transcribe the spoken audio verbatim in its original language (e.g., Hindi, Hinglish, or English). Do not translate.',
-            },
-          ],
+        const preferredLang =
+          req.body && typeof (req.body as Record<string, unknown>).language === 'string' &&
+          ((req.body as Record<string, unknown>).language === 'hi' ||
+            (req.body as Record<string, unknown>).language === 'en')
+            ? ((req.body as Record<string, unknown>).language as 'hi' | 'en')
+            : undefined;
+        const transcribed = await transcribeAudioWithFallback({
+          ai,
+          ThinkingLevel,
+          audioBase64,
+          audioMimeType,
+          preferredLanguage: preferredLang,
         });
-        transcript = (transcribeInteraction.output_text || '').trim();
+        transcript = stripControlChars(transcribed).trim().slice(0, MAX_TRANSCRIPT_CHARS);
       }
 
       if (!transcript) {
@@ -109,93 +537,29 @@ async function startServer() {
         return;
       }
 
-      const recentContext =
-        conversationHistory.length > 0
-          ? '\nRecent conversation:\n' +
-            conversationHistory
-              .slice(-6)
-              .map((m) => `${m.role === 'user' ? 'User' : 'Agent'}: ${m.text}`)
-              .join('\n')
-          : '';
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `Active angle mode: ${angleUnit}. Previous answer (ANS): ${ans}.${recentContext}\nCurrent user speech: "${transcript}"`,
-        config: {
-          systemInstruction:
-            'You are a responsive, intelligent conversational AI voice agent built into a scientific calculator and utility workspace.\n' +
-            'Understand Hindi, Hinglish, and English seamlessly.\n' +
-            'Language rule: If the user speaks Hindi or Hinglish, set replyLanguage="hi" and write spokenSummary in natural, conversational Hindi (Devanagari script). Otherwise set replyLanguage="en" and write spokenSummary in clear English.\n\n' +
-            'Choose the best structured action:\n' +
-            '- action="calculate": ALWAYS use this when the user asks ANY arithmetic or math calculation (e.g. "2 + 2 कितना होता है", "500 plus 250", "पांच सौ में दो सौ पचास जोड़ो", "sqrt(1728) + sin(45)", "15 का स्क्वायर", "what is 25% of 400"). Return a valid mathjs expression in "expression" (e.g. "2 + 2", "15^2", "400 * 25%"). Trig functions sin, cos, tan, asin, acos, atan automatically respect the active angle mode.\n' +
-            '- action="convert": When user asks to convert units (e.g. "convert 50 mph to m/s", "100 किलोमीटर को मील में बदलो"). Populate conversionValue (number), conversionFrom (short symbol/name), conversionTo (short symbol/name), and conversionCategory (one of: length, mass, temperature, time, velocity, area, volume, energy, power, pressure, data, angle, frequency).\n' +
-            '- action="graph": When user says "plot ...", "graph ...", "ग्राफ बनाओ ...". Populate graphExpression in terms of x.\n' +
-            '- action="clear" | "memory_add" | "memory_recall" | "memory_clear": For calculator memory/clear commands.\n' +
-            '- action="reply": For greetings, general non-calculation questions, science/math explanations, formulas, follow-ups, or conversational speech. Keep spokenSummary direct and concise (1–2 sentences, max 40 words). Always write whole numbers as integers (e.g. "4", never "4.0").',
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              action: {
-                type: Type.STRING,
-                enum: [
-                  'calculate',
-                  'convert',
-                  'graph',
-                  'clear',
-                  'memory_add',
-                  'memory_recall',
-                  'memory_clear',
-                  'reply',
-                ],
-              },
-              replyLanguage: {
-                type: Type.STRING,
-                enum: ['en', 'hi'],
-              },
-              expression: { type: Type.STRING },
-              conversionCategory: { type: Type.STRING },
-              conversionValue: { type: Type.NUMBER },
-              conversionFrom: { type: Type.STRING },
-              conversionTo: { type: Type.STRING },
-              graphExpression: { type: Type.STRING },
-              spokenSummary: { type: Type.STRING },
-            },
-            required: ['action', 'replyLanguage', 'spokenSummary'],
-          },
-        },
+      const intent = await interpretMathOrVoiceCommand({
+        ai,
+        ThinkingLevel,
+        Type,
+        transcript,
+        angleUnit,
+        ans,
+        conversationHistory,
       });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-        spokenSummary?: string;
-        [key: string]: unknown;
-      };
-      if (typeof parsed.spokenSummary === 'string') {
-        parsed.spokenSummary = parsed.spokenSummary.replace(
-          /(^|[^.\d])(-?\d+)\.0+(?![.\d])/g,
-          '$1$2'
-        );
-      }
-      res.json({ transcript, intent: parsed });
+      res.json({ transcript, intent });
     } catch (err) {
-      const formatted = formatGeminiError(err);
+      const formatted = formatGeminiError(err, 'voice/interpret');
       res.status(formatted.status).json({ error: formatted.message });
     }
   });
 
-  // Neural TTS Readout via Gemini Interactions API
-  app.post('/api/voice/speak', async (req, res) => {
+  // Neural TTS Readout via Gemini generateContent with model fallback + WAV normalization
+  app.post('/api/voice/speak', speakLimiter, compactJsonParser, async (req, res) => {
     try {
-      const { text, language } = req.body as { text?: string; language?: string };
-      if (!text || !text.trim()) {
-        res.status(400).json({ error: 'Text is required for speech synthesis.' });
-        return;
-      }
+      const { text: cleanedText, language } = validateSpeakRequest(req.body);
 
-      const cleaned = text
-        .trim()
-        .replace(/(^|[^.\d])(-?\d+)\.0+(?![.\d])/g, '$1$2');
+      const cleaned = cleanedText.replace(/(^|[^.\d])(-?\d+)\.0+(?![.\d])/g, '$1$2');
       const hasDevanagari = /[\u0900-\u097F]/.test(cleaned);
       const speechLang =
         language === 'hi' || language === 'hi-IN' || hasDevanagari ? 'hi-IN' : 'en-US';
@@ -212,7 +576,7 @@ async function startServer() {
         '10': 'ten', '11': 'eleven', '12': 'twelve', '13': 'thirteen', '14': 'fourteen',
         '15': 'fifteen', '16': 'sixteen', '17': 'seventeen', '18': 'eighteen', '19': 'nineteen', '20': 'twenty',
       };
-      let ttsText = cleaned;
+      let ttsText = buildTtsFriendlySummary(cleaned, 1200);
       if (/^-?\d+$/.test(cleaned)) {
         const isNeg = cleaned.startsWith('-');
         const absStr = isNeg ? cleaned.slice(1) : cleaned;
@@ -222,61 +586,168 @@ async function startServer() {
         }
       }
 
-      const { ai } = await getGenAi();
-      const interaction = await ai.interactions.create({
-        model: 'gemini-3.8-flash-lite-tts',
-        input: [
-          {
-            type: 'text',
-            text: ttsText,
-            annotations: [
-              {
-                type: 'speech_metadata',
-                style:
-                  speechLang === 'hi-IN'
-                    ? 'Clear, friendly, natural Hindi conversational assistant voice. Speak whole numbers directly without adding point zero.'
-                    : 'Clear, friendly, concise voice assistant. Speak whole numbers directly without adding point zero.',
-              },
-            ],
-          },
-        ],
-        response_format: { type: 'audio' },
-        generation_config: {
-          speech_config: [
-            {
-              language: speechLang,
-              voice: 'Kore',
-            },
-          ],
-        },
-      });
+      const stylePrompt =
+        speechLang === 'hi-IN'
+          ? 'Clear, friendly, natural Hindi conversational assistant voice. Speak whole numbers directly without adding point zero.'
+          : 'Clear, friendly, concise voice assistant. Speak whole numbers directly without adding point zero.';
 
-      const audio = interaction.output_audio;
-      if (!audio?.data) {
+      const { ai } = await getGenAi('v1beta');
+
+      if (cachedTtsResolution && cachedTtsResolution.expiresAt > Date.now() && cachedTtsResolution.mode === 'browser') {
+        res.json({ fallback: 'browser' });
+        return;
+      }
+
+      const allCandidates: Array<{ model: string; useSpeechMetadata: boolean }> = [
+        { model: 'gemini-3.8-flash-lite-tts', useSpeechMetadata: true },
+        { model: 'gemini-3.8-flash-tts', useSpeechMetadata: true },
+        { model: 'gemini-2.5-flash-preview-tts', useSpeechMetadata: false },
+      ];
+
+      const ttsCandidates =
+        cachedTtsResolution && cachedTtsResolution.expiresAt > Date.now()
+          ? [
+              ...allCandidates.filter((c) => c.model === cachedTtsResolution!.mode),
+              ...allCandidates.filter((c) => c.model !== cachedTtsResolution!.mode),
+            ]
+          : allCandidates;
+
+      let rawAudioData: string | undefined;
+      let rawAudioMime: string | undefined;
+      let fallbackToBrowser = true;
+
+      for (const candidate of ttsCandidates) {
+        try {
+          const response = await withTimeoutAndRetry(
+            (signal) =>
+              ai.models.generateContent({
+                model: candidate.model,
+                contents: [
+                  {
+                    role: 'user',
+                    parts: [
+                      candidate.useSpeechMetadata
+                        ? {
+                            text: ttsText,
+                            speechMetadata: { style: stylePrompt },
+                          }
+                        : {
+                            text: ttsText,
+                          },
+                    ],
+                  },
+                ],
+                config: {
+                  abortSignal: signal,
+                  responseModalities: ['AUDIO'],
+                  speechConfig: {
+                    voiceConfig: {
+                      prebuiltVoiceConfig: { voiceName: 'Kore' },
+                    },
+                  },
+                },
+              }),
+            { timeoutMs: 8_500, maxRetries: 0 }
+          );
+
+          const audioPart = response.candidates?.[0]?.content?.parts?.find(
+            (p) => p.inlineData?.data
+          );
+          if (audioPart?.inlineData?.data) {
+            rawAudioData = audioPart.inlineData.data;
+            rawAudioMime = audioPart.inlineData.mimeType;
+            cachedTtsResolution = {
+              mode: candidate.model,
+              expiresAt: Date.now() + TTS_RESOLUTION_TTL_MS,
+            };
+            fallbackToBrowser = false;
+            break;
+          }
+          fallbackToBrowser = false;
+        } catch (modelErr) {
+          const errStatus = (modelErr as { status?: number })?.status;
+          const errMsg = modelErr instanceof Error ? modelErr.message : String(modelErr);
+          const isRateLimited =
+            errStatus === 429 ||
+            errMsg.includes('RESOURCE_EXHAUSTED') ||
+            errMsg.includes('429');
+          if (isRateLimited) {
+            // Fall back cleanly to browser SpeechSynthesis without burning additional TTS calls
+            fallbackToBrowser = true;
+            break;
+          }
+          const isUnsupportedForCandidate =
+            isModelNotFoundError(modelErr) ||
+            errStatus === 400 ||
+            errMsg.includes('INVALID_ARGUMENT');
+          if (!isUnsupportedForCandidate) {
+            throw modelErr;
+          }
+          if (cachedTtsResolution?.mode === candidate.model) {
+            cachedTtsResolution = null;
+          }
+        }
+      }
+
+      if (!rawAudioData) {
+        if (fallbackToBrowser) {
+          cachedTtsResolution = {
+            mode: 'browser',
+            expiresAt: Date.now() + TTS_BROWSER_COOLDOWN_MS,
+          };
+          // Graceful fallback so frontend switches to Web Speech Synthesis cleanly
+          res.json({ fallback: 'browser' });
+          return;
+        }
         res.status(502).json({ error: 'No audio returned from speech model.' });
         return;
       }
 
-      res.json({
-        audioBase64: audio.data,
-        mimeType: audio.mime_type || 'audio/wav',
-      });
+      const normalizedAudio = ensureWavAudio(rawAudioData, rawAudioMime);
+      res.json(normalizedAudio);
     } catch (err) {
-      const formatted = formatGeminiError(err);
+      const formatted = formatGeminiError(err, 'voice/speak');
       res.status(formatted.status).json({ error: formatted.message });
     }
   });
 
+  // Safe JSON error handler for API routes (body parser limits, malformed JSON, unexpected errors)
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const typedErr = err as { type?: string; status?: number };
+    if (typedErr?.type === 'entity.too.large' || typedErr?.status === 413) {
+      res.status(413).json({ error: 'Request payload is too large.' });
+      return;
+    }
+    if (typedErr?.type === 'entity.parse.failed' || (err instanceof SyntaxError && typedErr?.status === 400)) {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    safeLogError('API middleware error', err);
+    res.status(500).json({ error: 'Internal server error.' });
+  });
+
+  // JSON 404 for unmatched API routes so SPA fallback never masks missing endpoints
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  const server = http.createServer(app);
+  let viteDevServer: { close: () => Promise<void> } | null = null;
+
   if (!isProd) {
+    const hmrConfig = process.env.DISABLE_HMR === 'true' ? false : { server };
     const viteMiddlewarePromise = import('vite')
       .then(({ createServer: createViteServer }) =>
         createViteServer({
-          server: { middlewareMode: true },
+          server: { middlewareMode: true, hmr: hmrConfig },
           appType: 'spa',
-        }).then((vite) => vite.middlewares)
+        }).then((vite) => {
+          viteDevServer = vite;
+          return vite.middlewares;
+        })
       )
       .catch((err) => {
-        console.error('Vite dev middleware failed to initialize:', err);
+        safeLogError('Vite dev middleware initialization failed', err);
         throw err;
       });
     app.use((req, res, next) => {
@@ -286,18 +757,67 @@ async function startServer() {
     });
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    const indexHtmlPath = path.join(distDir, 'index.html');
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+      })
+    );
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      if (!fs.existsSync(indexHtmlPath)) {
+        res.status(503).send('Application build not found. Run "npm run build" before starting in production.');
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(indexHtmlPath, (err) => {
+        if (err && !res.headersSent) {
+          safeLogError('SPA fallback sendFile failed', err);
+          res.status(500).send('Unable to load application.');
+        }
+      });
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Axiom Lab server running on http://0.0.0.0:${PORT}`);
+  server.on('error', (err) => {
+    safeLogError('HTTP server listen failed', err);
+    process.exit(1);
   });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Axiom Lab server running on http://0.0.0.0:${PORT} (${isProd ? 'production' : 'development'})`);
+  });
+
+  const shutdown = (signal: string) => {
+    console.log(`[server] Received ${signal}, shutting down gracefully...`);
+    Promise.resolve(viteDevServer?.close())
+      .catch(() => {})
+      .finally(() => {
+        server.close(() => {
+          process.exit(0);
+        });
+      });
+    const forceTimer = setTimeout(() => {
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start server:', err);
+  safeLogError('Failed to start server', err);
   process.exit(1);
 });

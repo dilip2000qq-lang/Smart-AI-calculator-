@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Mic, PanelTop, PanelTopClose, HelpCircle } from 'lucide-react';
+import { Mic, PanelTop, PanelTopClose, HelpCircle, Scale } from 'lucide-react';
 import {
   AngleUnit,
   cleanNumericString,
   evaluateExpression,
   formatSciNumber,
+  solveEquation,
   tryFastVoiceParse,
 } from './lib/mathEngine';
 import {
@@ -23,8 +24,11 @@ import {
   VoiceConversationTurn,
 } from './components/VoiceCommandBar';
 import { HelpModal } from './components/HelpModal';
+import { ShortcutLegend, ShortcutTooltip } from './components/ShortcutHint';
+import { SettingsMenu, ThemeMode } from './components/SettingsMenu';
+import { OpenSourceSoftwarePage } from './components/OpenSourceSoftwarePage';
 
-type WorkspaceTab = 'calculator' | 'converter';
+type WorkspaceTab = 'calculator' | 'converter' | 'oss';
 
 interface VoiceIntentResponse {
   action:
@@ -44,12 +48,78 @@ interface VoiceIntentResponse {
   conversionTo?: string;
   graphExpression?: string;
   spokenSummary: string;
+  ttsSummary?: string;
+  steps?: string[];
+  finalAnswer?: string;
+}
+
+function buildSpokenTtsSnippet(rawText: string, maxChars = 1200): string {
+  const cleaned = rawText
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[*_`#]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  const slice = cleaned.slice(0, maxChars);
+  const lastStop = Math.max(
+    slice.lastIndexOf('. '),
+    slice.lastIndexOf('। '),
+    slice.lastIndexOf('? '),
+    slice.lastIndexOf('! ')
+  );
+  if (lastStop > maxChars * 0.45) {
+    return slice.slice(0, lastStop + 1).trim();
+  }
+  return slice.trim();
+}
+
+async function parseJsonResponse<T = Record<string, unknown>>(res: Response): Promise<T> {
+  const raw = await res.text();
+  if (!raw.trim()) {
+    return {} as T;
+  }
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw new Error(
+      res.ok
+        ? 'Received an unexpected non-JSON response from the server.'
+        : `Server returned error (${res.status}). Please retry.`
+    );
+  }
 }
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('calculator');
   const [showTopBar, setShowTopBar] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      return window.localStorage.getItem('axiom_lab_theme') === 'light' ? 'light' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    root.style.colorScheme = theme;
+    try {
+      window.localStorage.setItem('axiom_lab_theme', theme);
+    } catch {
+      // Ignore storage access errors
+    }
+  }, [theme]);
+
+  const handleToggleTheme = useCallback((next?: ThemeMode) => {
+    setTheme((prev) => next ?? (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
 
   // Calculator state
   const [expression, setExpression] = useState('');
@@ -67,21 +137,28 @@ export default function App() {
     }
     return 'DEG';
   });
-  const [sciNotation, setSciNotation] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem('axiom_lab_sci_notation') === 'true';
-    } catch {
-      return false;
-    }
-  });
+  const [sciNotation, setSciNotation] = useState<boolean>(false);
   const [memoryValue, setMemoryValue] = useState(0);
-  const [history, setHistory] = useState<CalcHistoryItem[]>([]);
+  const [history, setHistory] = useState<CalcHistoryItem[]>(() => {
+    try {
+      const saved = window.localStorage.getItem('axiom_lab_calc_history');
+      if (!saved) return [];
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) {
+        return parsed.slice(0, 40);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return [];
+  });
   const [graphExpression, setGraphExpression] = useState('sin(x) * cos(x/2)');
-  const [calcRightTab, setCalcRightTab] = useState<'tape' | 'graph'>('tape');
+  const [equationExpression, setEquationExpression] = useState('2x + 5 = 15');
+  const [calcRightTab, setCalcRightTab] = useState<'tape' | 'graph' | 'solve'>('tape');
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [lastEvalMeta, setLastEvalMeta] = useState<{ id: number; expression: string } | null>(null);
 
-  // Persist angle unit and scientific notation preferences
+  // Persist angle unit and calculation history
   useEffect(() => {
     try {
       window.localStorage.setItem('axiom_lab_angle_unit', angleUnit);
@@ -92,12 +169,20 @@ export default function App() {
 
   useEffect(() => {
     try {
-      window.localStorage.setItem('axiom_lab_sci_notation', String(sciNotation));
+      window.localStorage.setItem('axiom_lab_calc_history', JSON.stringify(history));
     } catch {
       // Ignore storage access errors
     }
-    setLastFormatted(formatSciNumber(lastAnswer, sciNotation));
-  }, [sciNotation, lastAnswer]);
+  }, [history]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.removeItem('axiom_lab_sci_notation');
+    } catch {
+      // Ignore storage access errors
+    }
+    setLastFormatted(formatSciNumber(lastAnswer, false));
+  }, [lastAnswer]);
 
   // Unit Converter state
   const [convCategoryId, setConvCategoryId] = useState('length');
@@ -124,6 +209,8 @@ export default function App() {
   const voiceBarRef = useRef<VoiceCommandBarHandle | null>(null);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const speakRequestIdRef = useRef(0);
+  const browserTtsCooldownUntilRef = useRef(0);
+  const evalSeqRef = useRef(0);
 
   useEffect(() => {
     try {
@@ -133,7 +220,7 @@ export default function App() {
     }
   }, [voiceLang]);
 
-  // Global keyboard shortcuts: Spacebar / Ctrl+M for voice trigger, Alt+1..2 for workspace tabs
+  // Global keyboard shortcuts: Spacebar / Ctrl+M for voice trigger, ? / F1 for Help
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -153,7 +240,9 @@ export default function App() {
         return;
       }
 
-      // Spacebar triggers voice command when focus is not on a text field, button, or link
+      const hasOpenDialog = Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
+
+      // Spacebar triggers voice command when focus is not on a text field, button, link, or open modal
       if (
         (e.code === 'Space' || e.key === ' ') &&
         !e.ctrlKey &&
@@ -161,7 +250,8 @@ export default function App() {
         !e.altKey &&
         !e.shiftKey &&
         !isTextField &&
-        !isInteractiveControl
+        !isInteractiveControl &&
+        !hasOpenDialog
       ) {
         e.preventDefault();
         setVoiceBarOpen(true);
@@ -183,17 +273,6 @@ export default function App() {
         e.preventDefault();
         setHelpOpen((prev) => !prev);
         return;
-      }
-
-      // Alt+1..2 switches workspaces cleanly
-      if (e.altKey && !e.ctrlKey && !e.metaKey) {
-        if (e.key === '1') {
-          e.preventDefault();
-          setActiveTab('calculator');
-        } else if (e.key === '2') {
-          e.preventDefault();
-          setActiveTab('converter');
-        }
       }
     };
 
@@ -260,26 +339,46 @@ export default function App() {
 
   const speakText = useCallback(
     (text: string, language?: 'en' | 'hi') => {
-      if (!text) return;
+      const ttsInput = buildSpokenTtsSnippet(text);
+      if (!ttsInput) return;
       stopSpeaking();
       const requestId = ++speakRequestIdRef.current;
       setIsSpeaking(true);
 
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 6000);
+      if (Date.now() < browserTtsCooldownUntilRef.current) {
+        speakWithBrowserFallback(ttsInput, language);
+        return;
+      }
 
-      fetch('/api/voice/speak', {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 12_000);
+      const speakUrl = new URL('/api/voice/speak', window.location.origin).toString();
+
+      fetch(speakUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, language }),
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ text: ttsInput, language }),
         signal: ctrl.signal,
       })
         .then(async (r) => {
-          const d = (await r.json()) as { audioBase64?: string; mimeType?: string };
+          const d = await parseJsonResponse<{
+            audioBase64?: string;
+            mimeType?: string;
+            fallback?: string;
+          }>(r);
+          if (requestId !== speakRequestIdRef.current) return;
+          if (r.ok && d.fallback === 'browser') {
+            browserTtsCooldownUntilRef.current = Date.now() + 60_000;
+            speakWithBrowserFallback(ttsInput, language);
+            return;
+          }
           if (!r.ok || !d.audioBase64) {
             throw new Error('TTS unavailable');
           }
-          if (requestId !== speakRequestIdRef.current) return;
 
           const audio = new Audio(
             `data:${d.mimeType || 'audio/wav'};base64,${d.audioBase64}`
@@ -291,13 +390,13 @@ export default function App() {
           };
           audio.onerror = () => {
             if (activeAudioRef.current === audio) activeAudioRef.current = null;
-            speakWithBrowserFallback(text, language);
+            speakWithBrowserFallback(ttsInput, language);
           };
           await audio.play();
         })
         .catch(() => {
           if (requestId !== speakRequestIdRef.current) return;
-          speakWithBrowserFallback(text, language);
+          speakWithBrowserFallback(ttsInput, language);
         })
         .finally(() => {
           clearTimeout(timer);
@@ -331,22 +430,54 @@ export default function App() {
     [angleUnit]
   );
 
+  const updateExpression: React.Dispatch<React.SetStateAction<string>> = useCallback(
+    (next) => {
+      setEvalError(null);
+      setExpression(next);
+    },
+    []
+  );
+
   const handleEvaluate = useCallback(
     (exprOverride?: string, source: CalcHistoryItem['source'] = 'keypad') => {
       const targetExpr = (exprOverride ?? expression).trim();
       if (!targetExpr) return null;
 
+      if (targetExpr.includes('=')) {
+        const eqRes = solveEquation(targetExpr, angleUnit, lastAnswer, sciNotation);
+        if (!eqRes.ok) {
+          setEvalError(eqRes.error || 'Invalid equation');
+          return { ok: false, error: eqRes.error || 'Invalid equation' };
+        }
+        setEvalError(null);
+        setExpression(targetExpr);
+        setEquationExpression(targetExpr);
+        setCalcRightTab('solve');
+        setRightPanelOpen(true);
+        const primaryVal = eqRes.solutions[0] ?? 0;
+        if (eqRes.solutions.length > 0) {
+          setLastAnswer(primaryVal);
+        }
+        setLastEvalMeta({ id: ++evalSeqRef.current, expression: targetExpr });
+        recordHistory(targetExpr, eqRes.summary, primaryVal, source);
+        return {
+          ok: true,
+          value: primaryVal,
+          formatted: eqRes.formattedSolutions[0] ?? eqRes.summary,
+        };
+      }
+
       const res = evaluateExpression(targetExpr, angleUnit, lastAnswer, sciNotation);
       if (!res.ok || res.value === undefined || !res.formatted) {
         setEvalError(res.error || 'Invalid expression');
-        return null;
+        return res;
       }
 
       setEvalError(null);
       setExpression(targetExpr);
       setLastAnswer(res.value);
       setLastFormatted(res.formatted);
-      setLastEvalMeta({ id: Date.now(), expression: targetExpr });
+      setLastEvalMeta({ id: ++evalSeqRef.current, expression: targetExpr });
       recordHistory(targetExpr, res.formatted, res.value, source);
       return res;
     },
@@ -397,22 +528,34 @@ export default function App() {
         : intent.replyLanguage || voiceLang;
       setLastTranscript(transcript);
 
-      const finishReply = (rawMsg: string) => {
+      const finishReply = (rawMsg: string, spokenOverride?: string) => {
         const msg = cleanNumericString(rawMsg);
         setLastVoiceSummary(msg);
         appendConversationTurns(transcript, msg, lang);
-        if (voiceReplyEnabled && msg) {
-          speakText(msg, lang);
+        const toSpeak = cleanNumericString(spokenOverride || msg);
+        if (voiceReplyEnabled && toSpeak) {
+          speakText(toSpeak, lang);
         }
       };
 
       if (intent.action === 'calculate' && intent.expression) {
         setActiveTab('calculator');
         const res = handleEvaluate(intent.expression, 'voice');
-        const msg = res?.formatted
-          ? res.formatted
-          : intent.spokenSummary || 'Could not evaluate expression';
-        finishReply(msg);
+        if (res?.ok && res.formatted) {
+          finishReply(res.formatted);
+          return;
+        }
+        // If AI emitted a multi-step or symbolic expression that mathjs cannot evaluate directly,
+        // preserve the AI's step-by-step spokenSummary rather than failing with a raw syntax error.
+        if (
+          intent.spokenSummary &&
+          intent.spokenSummary.trim() !== intent.expression.trim()
+        ) {
+          setEvalError(null);
+          finishReply(intent.spokenSummary, intent.ttsSummary);
+          return;
+        }
+        finishReply(res?.error || intent.spokenSummary || 'Could not evaluate expression');
         return;
       }
 
@@ -495,7 +638,7 @@ export default function App() {
         return;
       }
 
-      finishReply(intent.spokenSummary);
+      finishReply(intent.spokenSummary, intent.ttsSummary);
     },
     [
       handleEvaluate,
@@ -529,11 +672,16 @@ export default function App() {
 
       setVoiceProcessing(true);
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 18000);
+      const timer = setTimeout(() => ctrl.abort(), 75_000);
       try {
-        const res = await fetch('/api/voice/interpret', {
+        const interpretUrl = new URL('/api/voice/interpret', window.location.origin).toString();
+        const res = await fetch(interpretUrl, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
           body: JSON.stringify({
             transcript,
             angleUnit,
@@ -545,8 +693,14 @@ export default function App() {
           }),
           signal: ctrl.signal,
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Voice interpretation failed.');
+        const data = await parseJsonResponse<{
+          transcript?: string;
+          intent?: VoiceIntentResponse;
+          error?: string;
+        }>(res);
+        if (!res.ok || !data.intent) {
+          throw new Error(data.error || 'Voice interpretation failed.');
+        }
         applyVoiceIntent(data.transcript || transcript, data.intent);
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
@@ -570,13 +724,21 @@ export default function App() {
     async (audioBase64: string, mimeType: string) => {
       setVoiceError(null);
       setVoiceProcessing(true);
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 75_000);
       try {
-        const res = await fetch('/api/voice/interpret', {
+        const interpretUrl = new URL('/api/voice/interpret', window.location.origin).toString();
+        const res = await fetch(interpretUrl, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
           body: JSON.stringify({
             audioBase64,
             audioMimeType: mimeType,
+            language: voiceLang,
             angleUnit,
             ans: lastAnswer,
             conversationHistory: voiceConversation.map((t) => ({
@@ -584,17 +746,33 @@ export default function App() {
               text: t.text,
             })),
           }),
+          signal: ctrl.signal,
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Audio transcription failed.');
+        const data = await parseJsonResponse<{
+          transcript?: string;
+          intent?: VoiceIntentResponse;
+          error?: string;
+        }>(res);
+        if (!res.ok || !data.intent) {
+          throw new Error(data.error || 'Audio transcription failed.');
+        }
         applyVoiceIntent(data.transcript || 'Audio command', data.intent);
       } catch (err) {
-        setVoiceError(err instanceof Error ? err.message : 'Unable to transcribe audio.');
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          setVoiceError(
+            voiceLang === 'hi'
+              ? 'ऑडियो प्रोसेस करने में समय लग रहा है। कृपया फिर से प्रयास करें।'
+              : 'Audio processing timed out. Please try again.'
+          );
+        } else {
+          setVoiceError(err instanceof Error ? err.message : 'Unable to transcribe audio.');
+        }
       } finally {
+        clearTimeout(timer);
         setVoiceProcessing(false);
       }
     },
-    [angleUnit, lastAnswer, voiceConversation, applyVoiceIntent]
+    [angleUnit, lastAnswer, voiceConversation, applyVoiceIntent, voiceLang]
   );
 
   const handleReceiveExternalValue = useCallback(
@@ -616,10 +794,10 @@ export default function App() {
   }, []);
 
   return (
-    <div className="min-h-screen bg-[#07090E] text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-[#07090E] dark:text-slate-100 flex flex-col transition-colors duration-150">
       {/* Collapsible Top Navigation Bar */}
       {showTopBar && (
-        <header className="border-b border-slate-800/90 bg-[#07090E]">
+        <header className="border-b border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#07090E]">
           <div className="max-w-[1280px] mx-auto px-3 sm:px-6 min-h-14 py-2 sm:py-0 sm:h-16 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 sm:gap-8">
             {/* Zone 1: Single-line Wordmark */}
             <a
@@ -628,13 +806,13 @@ export default function App() {
                 e.preventDefault();
                 setActiveTab('calculator');
               }}
-              className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+              className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
             >
               Axiom Lab
             </a>
 
             {/* Zone 2: Concise single-line navigation links */}
-            <nav className="order-3 sm:order-2 w-full sm:w-auto flex items-center gap-5 sm:gap-6 overflow-x-auto pb-1 sm:pb-0">
+            <nav className="order-3 sm:order-2 w-full sm:w-auto flex items-center gap-5 sm:gap-6 overflow-visible pb-1 sm:pb-0">
               {(
                 [
                   ['calculator', 'Calculator'],
@@ -645,19 +823,19 @@ export default function App() {
                   key={id}
                   type="button"
                   onClick={() => setActiveTab(id)}
-                  className={`text-sm font-medium py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 text-sm font-medium py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 rounded-t ${
                     activeTab === id
-                      ? 'text-cyan-300 border-cyan-400'
-                      : 'text-slate-400 border-transparent hover:text-slate-200 hover:border-slate-700'
+                      ? 'text-cyan-700 dark:text-cyan-300 border-cyan-500 dark:border-cyan-400'
+                      : 'text-slate-600 dark:text-slate-400 border-transparent hover:text-slate-900 dark:hover:text-slate-200 hover:border-slate-300 dark:hover:border-slate-700'
                   }`}
                 >
-                  {label}
+                  <span>{label}</span>
                 </button>
               ))}
             </nav>
 
-            {/* Zone 3: Single Primary Action + Hide Toggle */}
-            <div className="order-2 sm:order-3 flex items-center gap-2 shrink-0">
+            {/* Zone 3: Single Primary Action + Settings + Help + Open Source Software + Hide Toggle */}
+            <div className="order-2 sm:order-3 flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => {
@@ -670,32 +848,76 @@ export default function App() {
                 }}
                 aria-expanded={voiceBarOpen}
                 aria-keyshortcuts="Space Control+M"
-                title="Voice Command (Spacebar)"
-                className={`inline-flex items-center gap-2 px-3 sm:px-4 py-2 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
+                className={`group relative inline-flex items-center gap-2 px-3 sm:px-4 py-2 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
                   voiceBarOpen
-                    ? 'bg-cyan-500 text-slate-950'
-                    : 'bg-[#111827] border border-slate-700 hover:border-cyan-500/50 text-slate-100'
+                    ? 'bg-cyan-600 dark:bg-cyan-500 text-white dark:text-slate-950'
+                    : 'bg-white dark:bg-[#111827] border border-slate-300 dark:border-slate-700 hover:border-cyan-500/50 text-slate-800 dark:text-slate-100'
                 }`}
               >
                 <Mic className="w-3.5 h-3.5" />
                 <span>Voice Command</span>
+                <ShortcutLegend
+                  keys="Space"
+                  className={
+                    voiceBarOpen
+                      ? 'hidden sm:inline-flex border-white/30 dark:border-slate-900/30 bg-white/15 dark:bg-slate-950/15 text-white dark:text-slate-950 group-hover:border-white/50 dark:group-hover:border-slate-900/50 group-hover:text-white dark:group-hover:text-slate-950'
+                      : 'hidden sm:inline-flex'
+                  }
+                />
+                <ShortcutTooltip
+                  label="Voice AI"
+                  shortcut="Space / Ctrl+M"
+                  position="bottom"
+                  align="right"
+                />
               </button>
+              <SettingsMenu
+                theme={theme}
+                onToggleTheme={handleToggleTheme}
+                voiceReplyEnabled={voiceReplyEnabled}
+                setVoiceReplyEnabled={setVoiceReplyEnabled}
+                showTopBar={showTopBar}
+                setShowTopBar={setShowTopBar}
+                isOpen={settingsOpen}
+                onOpenChange={setSettingsOpen}
+              />
               <button
                 type="button"
                 onClick={() => setHelpOpen(true)}
                 aria-label="Open Help Guide"
-                title="Help · सहायता (?)"
-                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-md border border-slate-800 bg-[#0B0F18] hover:border-cyan-500/50 text-xs font-medium text-slate-300 hover:text-cyan-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                aria-keyshortcuts="? F1"
+                className="group relative inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B0F18] hover:border-cyan-500/50 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-cyan-700 dark:hover:text-cyan-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
               >
-                <HelpCircle className="w-3.5 h-3.5 text-cyan-400" />
+                <HelpCircle className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
                 <span>Help</span>
+                <ShortcutLegend keys="?" />
+                <ShortcutTooltip
+                  label="Help Guide"
+                  shortcut="? / F1"
+                  position="bottom"
+                  align="right"
+                />
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab((prev) => (prev === 'oss' ? 'calculator' : 'oss'))}
+                aria-current={activeTab === 'oss' ? 'page' : undefined}
+                aria-label="Open Source Software"
+                className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                  activeTab === 'oss'
+                    ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B0F18] hover:border-cyan-500/50 text-slate-700 dark:text-slate-300 hover:text-cyan-700 dark:hover:text-cyan-300'
+                }`}
+              >
+                <Scale className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                <span>Open Source Software</span>
               </button>
               <button
                 type="button"
                 onClick={() => setShowTopBar(false)}
                 aria-label="Hide top navigation bar"
                 title="Hide top bar"
-                className="p-2 rounded-md border border-slate-800 bg-[#0B0F18] hover:border-slate-700 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                className="p-2 rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B0F18] hover:border-slate-300 dark:hover:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
               >
                 <PanelTopClose className="w-4 h-4" />
               </button>
@@ -707,25 +929,80 @@ export default function App() {
       {/* Main Workspace Container */}
       <main className="flex-1 w-full max-w-[1280px] mx-auto px-3 py-4 sm:px-6 sm:py-6">
         {!showTopBar && (
-          <div className="flex items-center justify-end gap-2 mb-3 sm:mb-4">
-            <button
-              type="button"
-              onClick={() => setHelpOpen(true)}
-              aria-label="Open Help Guide"
-              title="Help · सहायता (?)"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-800 bg-[#0B0F18] hover:border-cyan-500/50 text-xs font-medium text-slate-300 hover:text-cyan-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
-            >
-              <HelpCircle className="w-3.5 h-3.5 text-cyan-400" />
-              <span>Help</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowTopBar(true)}
-              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-md border border-slate-800 bg-[#0B0F18] hover:border-cyan-500/50 text-xs font-medium text-slate-300 hover:text-cyan-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
-            >
-              <PanelTop className="w-3.5 h-3.5 text-cyan-400" />
-              <span>Show Top Bar</span>
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3 sm:mb-4">
+            <div className="flex items-center gap-1.5">
+              {(
+                [
+                  ['calculator', 'Calculator'],
+                  ['converter', 'Unit Converter'],
+                ] as Array<[WorkspaceTab, string]>
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setActiveTab(id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                    activeTab === id
+                      ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B0F18] hover:border-slate-300 dark:hover:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <SettingsMenu
+                theme={theme}
+                onToggleTheme={handleToggleTheme}
+                voiceReplyEnabled={voiceReplyEnabled}
+                setVoiceReplyEnabled={setVoiceReplyEnabled}
+                showTopBar={showTopBar}
+                setShowTopBar={setShowTopBar}
+                isOpen={settingsOpen}
+                onOpenChange={setSettingsOpen}
+              />
+              <button
+                type="button"
+                onClick={() => setHelpOpen(true)}
+                aria-label="Open Help Guide"
+                aria-keyshortcuts="? F1"
+                className="group relative inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B0F18] hover:border-cyan-500/50 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-cyan-700 dark:hover:text-cyan-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+              >
+                <HelpCircle className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                <span>Help</span>
+                <ShortcutLegend keys="?" />
+                <ShortcutTooltip
+                  label="Help Guide"
+                  shortcut="? / F1"
+                  position="bottom"
+                  align="right"
+                />
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab((prev) => (prev === 'oss' ? 'calculator' : 'oss'))}
+                aria-current={activeTab === 'oss' ? 'page' : undefined}
+                aria-label="Open Source Software"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                  activeTab === 'oss'
+                    ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B0F18] hover:border-cyan-500/50 text-slate-700 dark:text-slate-300 hover:text-cyan-700 dark:hover:text-cyan-300'
+                }`}
+              >
+                <Scale className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                <span>Open Source Software</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowTopBar(true)}
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B0F18] hover:border-cyan-500/50 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-cyan-700 dark:hover:text-cyan-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+              >
+                <PanelTop className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                <span>Show Top Bar</span>
+              </button>
+            </div>
           </div>
         )}
         <VoiceCommandBar
@@ -749,56 +1026,75 @@ export default function App() {
           voiceError={voiceError}
         />
 
-        {activeTab === 'calculator' && (
-          <CalculatorWorkspace
-            expression={expression}
-            setExpression={setExpression}
-            lastAnswer={lastAnswer}
-            lastFormatted={lastFormatted}
-            evalError={evalError}
-            angleUnit={angleUnit}
-            setAngleUnit={setAngleUnit}
-            sciNotation={sciNotation}
-            setSciNotation={setSciNotation}
-            memoryValue={memoryValue}
-            onMemoryAction={handleMemoryAction}
-            onEvaluate={handleEvaluate}
-            onClearAll={handleClearAll}
-            history={history}
-            onClearHistory={() => setHistory([])}
-            onSpeakText={speakText}
-            voiceLang={voiceLang}
-            graphExpression={graphExpression}
-            setGraphExpression={setGraphExpression}
-            rightTab={calcRightTab}
-            setRightTab={setCalcRightTab}
-            rightPanelOpen={rightPanelOpen}
-            setRightPanelOpen={setRightPanelOpen}
-            lastEvalMeta={lastEvalMeta}
-            onTransferToConverter={handleTransferToConverter}
-            voiceBarOpen={voiceBarOpen}
-            onTriggerVoice={() => {
-              setVoiceBarOpen(true);
-              voiceBarRef.current?.toggleListening();
-            }}
-          />
-        )}
+        <div key={activeTab} className="animate-workspace-fade">
+          {activeTab === 'calculator' && (
+            <CalculatorWorkspace
+              expression={expression}
+              setExpression={updateExpression}
+              lastAnswer={lastAnswer}
+              lastFormatted={lastFormatted}
+              evalError={evalError}
+              angleUnit={angleUnit}
+              setAngleUnit={setAngleUnit}
+              sciNotation={false}
+              setSciNotation={() => setSciNotation(false)}
+              memoryValue={memoryValue}
+              onMemoryAction={handleMemoryAction}
+              onEvaluate={handleEvaluate}
+              onClearAll={handleClearAll}
+              history={history}
+              onClearHistory={() => setHistory([])}
+              onSpeakText={speakText}
+              voiceLang={voiceLang}
+              graphExpression={graphExpression}
+              setGraphExpression={setGraphExpression}
+              equationExpression={equationExpression}
+              setEquationExpression={setEquationExpression}
+              onRecordHistory={recordHistory}
+              onUseSolvedValue={(val: number, label: string) => {
+                const formatted = formatSciNumber(val, false);
+                setExpression(String(val));
+                setLastAnswer(val);
+                setLastFormatted(formatted);
+                setEvalError(null);
+                setLastEvalMeta({ id: ++evalSeqRef.current, expression: label });
+              }}
+              rightTab={calcRightTab}
+              setRightTab={setCalcRightTab}
+              rightPanelOpen={rightPanelOpen}
+              setRightPanelOpen={setRightPanelOpen}
+              lastEvalMeta={lastEvalMeta}
+              onTransferToConverter={handleTransferToConverter}
+              voiceBarOpen={voiceBarOpen}
+              onTriggerVoice={() => {
+                setVoiceBarOpen(true);
+                voiceBarRef.current?.toggleListening();
+              }}
+            />
+          )}
 
-        {activeTab === 'converter' && (
-          <UnitConverterWorkspace
-            categoryId={convCategoryId}
-            setCategoryId={setConvCategoryId}
-            fromUnitId={convFromUnitId}
-            setFromUnitId={setConvFromUnitId}
-            toUnitId={convToUnitId}
-            setToUnitId={setConvToUnitId}
-            inputValue={convInputValue}
-            setInputValue={setConvInputValue}
-            lastCalculatorAnswer={lastAnswer}
-            onSendToCalculator={handleReceiveExternalValue}
-            onSpeakText={speakText}
-          />
-        )}
+          {activeTab === 'converter' && (
+            <UnitConverterWorkspace
+              categoryId={convCategoryId}
+              setCategoryId={setConvCategoryId}
+              fromUnitId={convFromUnitId}
+              setFromUnitId={setConvFromUnitId}
+              toUnitId={convToUnitId}
+              setToUnitId={setConvToUnitId}
+              inputValue={convInputValue}
+              setInputValue={setConvInputValue}
+              lastCalculatorAnswer={lastAnswer}
+              onSendToCalculator={handleReceiveExternalValue}
+              onSpeakText={speakText}
+            />
+          )}
+
+          {activeTab === 'oss' && (
+            <OpenSourceSoftwarePage
+              onBackToCalculator={() => setActiveTab('calculator')}
+            />
+          )}
+        </div>
       </main>
 
       <HelpModal

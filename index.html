@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:," />
     <title>Axiom Lab — Scientific Voice Calculator</title>
     <meta
       name="description"
@@ -22,7 +23,17 @@
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#07090E] text-slate-100 antialiased selection:bg-cyan-500/30 selection:text-cyan-100">
+  <body class="bg-slate-50 text-slate-900 dark:bg-[#07090E] dark:text-slate-100 antialiased selection:bg-cyan-500/30 selection:text-cyan-950 dark:selection:text-cyan-100 transition-colors duration-150">
+    <script>
+      try {
+        var t = localStorage.getItem('axiom_lab_theme');
+        if (t === 'light') {
+          document.documentElement.classList.remove('dark');
+        } else {
+          document.documentElement.classList.add('dark');
+        }
+      } catch (e) {}
+    </script>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
